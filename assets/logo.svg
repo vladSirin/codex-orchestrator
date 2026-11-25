@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <rect x="24" y="24" width="208" height="208" rx="48" fill="#161B22" stroke="#30363D" stroke-width="4"/>
+  <!-- Top-left node (Host / Antigravity) -->
+  <circle cx="88" cy="92" r="26" fill="#0F2942" stroke="#38BDF8" stroke-width="6"/>
+  <path d="M88 78L98 100H78L88 78Z" fill="#38BDF8"/>
+  <!-- Bottom-right node (Codex CLI) -->
+  <circle cx="168" cy="164" r="26" fill="#0E2E26" stroke="#34D399" stroke-width="6"/>
+  <rect x="157" y="153" width="22" height="22" rx="5" fill="#34D399"/>
+  <!-- Bidirectional orchestration arcs -->
+  <path d="M118 86C149 86 168 104 168 130" stroke="#38BDF8" stroke-width="6" stroke-linecap="round"/>
+  <path d="M159 123L168 133L177 123" stroke="#38BDF8" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M138 170C107 170 88 152 88 126" stroke="#34D399" stroke-width="6" stroke-linecap="round"/>
+  <path d="M79 133L88 123L97 133" stroke="#34D399" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

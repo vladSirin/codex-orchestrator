@@ -1,0 +1,9 @@
+# Codex Orchestrator Auto-Routing
+
+Read the [orchestration skill](../skills/codex-orchestrator/SKILL.md) before dispatching Codex.
+
+- **Route work.** Handle quick lookups and small, local changes in the host. Delegate spec or ticket implementation, core or invariant work, multi-file changes, complex debugging, substantial helper/tooling work, and deep read-only research. Escalate a one- or two-file script or source change after more than two edit/test cycles in the same session.
+- **Follow project authority.** Use the active repository's `AGENTS.md` / `CLAUDE.md` and active workflow plugin for spec and ticket gates, coding rules, invariant paths, validators, and review-evidence formats. Prepare a named Git branch, named pending Perforce changelist, or bounded non-VCS directory as applicable. Keep push, merge, PR creation, and submit human-gated.
+- **Keep host ownership.** Stateful or interactive GUI and hardware MCP servers, including IDEs, engine editors, and browsers, stay host-owned unless explicitly configured otherwise. Give each Codex run one job with a pointer-first XML brief. For non-trivial planning, launch independent read-only Codex first with the user's wording and neutral workspace facts.
+- **Review the same pinned change.** Run a fresh read-only Codex review at `xhigh`. Add independent host Standards and Spec review for source code and governance or invariant changes. Use the single Codex pass for non-invariant docs, scratch/spec cleanups, routine Markdown, and standalone helper scripts. Resume only the affected axes on later rounds. Re-engage the host if the fix adds source files or changes public signatures or architecture.
+- **Stop on dispatch or output failure.** Report the failure and actionable stderr. Keep Codex evidence and its observation and inference labels verbatim. Await direction before any replacement run.

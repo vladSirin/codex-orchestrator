@@ -1,0 +1,21 @@
+{
+  "name": "codex-orchestrator",
+  "displayName": "Codex Orchestrator",
+  "version": "1.3.0",
+  "description": "Coordinate independent planning, bounded implementation, and evidence-based review between Antigravity and Codex. Pass structured output to the host and resume sessions by workspace and role.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "vladSirin",
+    "url": "https://github.com/vladSirin"
+  },
+  "homepage": "https://github.com/vladSirin/codex-orchestrator",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vladSirin/codex-orchestrator"
+  },
+  "suggestedPrompts": [
+    "Plan this feature independently with Codex and compare the two plans",
+    "Implement this spec with Codex and verify it against the acceptance criteria",
+    "Run an adversarial Two-Axis review of the current changes with structured output"
+  ]
+}

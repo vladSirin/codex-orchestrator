@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Two-Axis Review",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["standards_verdict", "spec_verdict", "summary", "findings", "docs_alignment", "next_steps"],
+  "properties": {
+    "standards_verdict": {
+      "type": "string",
+      "enum": ["GREEN", "WARNING", "BLOCKING"]
+    },
+    "spec_verdict": {
+      "type": "string",
+      "enum": ["GREEN", "WARNING", "BLOCKING", "SKIPPED"]
+    },
+    "summary": {
+      "type": "string"
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["axis", "severity", "title", "anchor", "evidence_chain", "confidence", "recommendation"],
+        "properties": {
+          "axis": {
+            "type": "string",
+            "enum": ["Standards", "Spec"]
+          },
+          "severity": {
+            "type": "string",
+            "enum": ["BLOCKING", "WARNING", "INFO"]
+          },
+          "title": {
+            "type": "string"
+          },
+          "anchor": {
+            "description": "File plus a symbol, heading, or short quote.",
+            "type": "string"
+          },
+          "evidence_chain": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["artifact_revision", "trigger_or_contract", "failure_path", "consequence"],
+            "properties": {
+              "artifact_revision": { "type": "string" },
+              "trigger_or_contract": { "type": "string" },
+              "failure_path": { "type": "string" },
+              "consequence": { "type": "string" }
+            }
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "recommendation": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "docs_alignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "notes"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["aligned", "contradictions", "not-applicable"]
+        },
+        "notes": { "type": "string" }
+      }
+    },
+    "next_steps": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}
