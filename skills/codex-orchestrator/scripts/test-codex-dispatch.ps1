@@ -669,11 +669,14 @@ function codex {
         }
         '{"type":"thread.started","thread_id":"' + $thread + '"}'
     }
-    if ($Case -notin @('resume-empty', 'incomplete-turn')) {
+    if ($Case -notin @('resume-empty', 'incomplete-turn', 'quota-exhausted')) {
         '{"type":"turn.completed"}'
     }
     if ($Case -eq 'native-failed') {
         & cmd.exe /d /c 'echo codex fixture diagnostic 1>&2 & exit /b 7'
+    } elseif ($Case -eq 'quota-exhausted') {
+        '{"type":"turn.failed","error":{"type":"usage_limit_reached","message":"You''ve hit your usage limit. Resets in 2h."}}'
+        & cmd.exe /d /c 'echo You have hit your usage limit 1>&2 & exit /b 1'
     } else {
         $global:LASTEXITCODE = 0
     }
@@ -739,6 +742,7 @@ $dispatchCases = @(
     @{ Name = 'confidence-over-maximum'; Message = $validReview.Replace('0.5', '1.000000000000000000000000000001'); Exit = 1; Error = 'schema maximum'; Session = '' }
     @{ Name = 'confidence-under-minimum'; Message = $validReview.Replace('0.5', '-0.000000000000000000000000000001'); Exit = 1; Error = 'schema minimum'; Session = '' }
     @{ Name = 'integer-precision-loss'; Schema = $integerSchema; Message = '{"count":79228162514264337593543950336}'; Exit = 1; Error = 'precision'; Session = '' }
+    @{ Name = 'quota-exhausted'; Exit = 1; Error = 'usage limit'; Session = '' }
 )
 
 foreach ($case in $dispatchCases) {
@@ -845,7 +849,16 @@ foreach ($case in $dispatchCases) {
                 }
                 'native-failed' {
                     Assert-Equal $summary.exit_code 7 'records native exit code'
+                    Assert-Equal $summary.failure_kind 'dispatch_failed' 'classifies generic native failure'
+                    Assert-True (-not $summary.quota_exhausted) 'generic failure is not quota_exhausted'
                     Assert-True ((Get-Content -Raw -LiteralPath $summary.artifacts.stderr).Contains('codex fixture diagnostic')) 'captures native stderr'
+                }
+                'quota-exhausted' {
+                    Assert-Equal $summary.exit_code 1 'records quota exit code'
+                    Assert-Equal $summary.failure_kind 'quota_exhausted' 'classifies quota_exhausted'
+                    Assert-True $summary.quota_exhausted 'sets quota_exhausted true'
+                    Assert-True ($summary.quota_detail.Contains('usage limit')) 'captures quota_detail'
+                    Assert-True (-not (Test-Path -LiteralPath $stateFile)) 'does not save state on quota failure'
                 }
             }
             Assert-True ((Read-CodexLastSession -StateFile $stateFile -Key $key) -ceq $case.Session) 'only verified sessions update state with the observed ID'
@@ -908,6 +921,32 @@ Invoke-Test 'Enum validation requires matching JSON types (rejects string "False
         $threw = $_.Exception.Message -match 'allowed values'
     }
     Assert-True $threw 'rejects string "False" against boolean false enum'
+}
+
+Invoke-Test 'Get-CodexFailureClassification distinguishes quota exhaustion from other failures and ignores successful runs' {
+    $okWithNoise = Get-CodexFailureClassification -Ok $true -ExitCode 0 -TurnFailed $false -StderrText "You've hit your usage limit"
+    Assert-Equal $okWithNoise.failure_kind '' 'successful run has empty failure_kind'
+    Assert-True (-not $okWithNoise.quota_exhausted) 'successful run ignores stderr noise'
+
+    $byCode = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -ErrorCodes @('usage_limit_reached')
+    Assert-Equal $byCode.failure_kind 'quota_exhausted' 'detects usage_limit_reached code'
+    Assert-True $byCode.quota_exhausted 'sets quota_exhausted from code'
+    Assert-Equal $byCode.quota_detail 'usage_limit_reached' 'falls back to code when no text message'
+
+    $byErrorMsg = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -Errors @("You've hit your usage limit. Try again in 3 hours.")
+    Assert-Equal $byErrorMsg.failure_kind 'quota_exhausted' 'detects usage limit error text'
+    Assert-True $byErrorMsg.quota_detail.Contains('Try again in 3 hours') 'preserves quota detail message'
+
+    $byStderr = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $false -StderrText "Error: insufficient_quota - exceeded your current quota"
+    Assert-Equal $byStderr.failure_kind 'quota_exhausted' 'detects insufficient_quota in stderr'
+
+    $authFail = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -Errors @('Authentication failed (401)')
+    Assert-Equal $authFail.failure_kind 'dispatch_failed' 'non-quota error stays dispatch_failed'
+    Assert-True (-not $authFail.quota_exhausted) 'non-quota error does not set quota_exhausted'
+
+    $valFail = Get-CodexFailureClassification -Ok $false -ExitCode 0 -TurnFailed $false -Errors @('Output schema validation failed.')
+    Assert-Equal $valFail.failure_kind 'validation_failed' 'exit 0 validation error is validation_failed'
+    Assert-True (-not $valFail.quota_exhausted) 'validation error does not set quota_exhausted'
 }
 
 Write-Host ""

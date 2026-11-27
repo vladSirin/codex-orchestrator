@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$WorkDir = (Get-Location).Path,
     [ValidateSet('workspace-write', 'read-only')]
@@ -297,6 +297,7 @@ function Parse-CodexEvents {
     $commands = [System.Collections.Generic.List[object]]::new()
     $fileChanges = [System.Collections.Generic.List[object]]::new()
     $errors = [System.Collections.Generic.List[string]]::new()
+    $errorCodes = [System.Collections.Generic.List[string]]::new()
     $usage = $null
     $turnCompleted = $false
     $turnFailed = $false
@@ -375,12 +376,26 @@ function Parse-CodexEvents {
             'turn.failed' {
                 $turnFailed = $true
                 $msg = ''
-                if ($ev.PSObject.Properties['error'] -and $null -ne $ev.error -and $ev.error.PSObject.Properties['message']) {
-                    $msg = [string]$ev.error.message
-                } elseif ($ev.PSObject.Properties['message']) {
-                    $msg = [string]$ev.message
-                } else {
-                    $msg = ($ev | ConvertTo-Json -Compress)
+                if ($ev.PSObject.Properties['error'] -and $null -ne $ev.error) {
+                    if ($ev.error.PSObject.Properties['type'] -and -not [string]::IsNullOrWhiteSpace([string]$ev.error.type)) {
+                        $errorCodes.Add([string]$ev.error.type)
+                    }
+                    if ($ev.error.PSObject.Properties['code'] -and -not [string]::IsNullOrWhiteSpace([string]$ev.error.code)) {
+                        $errorCodes.Add([string]$ev.error.code)
+                    }
+                    if ($ev.error.PSObject.Properties['message']) {
+                        $msg = [string]$ev.error.message
+                    }
+                }
+                if ([string]::IsNullOrWhiteSpace($msg)) {
+                    if ($ev.PSObject.Properties['message']) {
+                        $msg = [string]$ev.message
+                    } else {
+                        $msg = ($ev | ConvertTo-Json -Compress)
+                    }
+                }
+                if ($ev.PSObject.Properties['code'] -and -not [string]::IsNullOrWhiteSpace([string]$ev.code)) {
+                    $errorCodes.Add([string]$ev.code)
                 }
                 if (-not [string]::IsNullOrWhiteSpace($msg)) {
                     $errors.Add($msg)
@@ -388,6 +403,17 @@ function Parse-CodexEvents {
             }
             'error' {
                 $msg = ''
+                if ($ev.PSObject.Properties['error'] -and $null -ne $ev.error) {
+                    if ($ev.error.PSObject.Properties['type'] -and -not [string]::IsNullOrWhiteSpace([string]$ev.error.type)) {
+                        $errorCodes.Add([string]$ev.error.type)
+                    }
+                    if ($ev.error.PSObject.Properties['code'] -and -not [string]::IsNullOrWhiteSpace([string]$ev.error.code)) {
+                        $errorCodes.Add([string]$ev.error.code)
+                    }
+                }
+                if ($ev.PSObject.Properties['code'] -and -not [string]::IsNullOrWhiteSpace([string]$ev.code)) {
+                    $errorCodes.Add([string]$ev.code)
+                }
                 if ($ev.PSObject.Properties['message']) {
                     $msg = [string]$ev.message
                 } elseif ($ev.PSObject.Properties['error'] -and $null -ne $ev.error -and $ev.error.PSObject.Properties['message']) {
@@ -410,9 +436,86 @@ function Parse-CodexEvents {
         commands                = @($commands.ToArray())
         file_changes            = @($fileChanges.ToArray())
         errors                  = @($errors.ToArray())
+        error_codes             = @($errorCodes.ToArray())
         usage                   = $usage
         turn_completed          = $turnCompleted
         turn_failed             = $turnFailed
+    }
+}
+
+function Get-CodexFailureClassification {
+    <#
+    .SYNOPSIS
+        Classify failed Codex runs into quota_exhausted, validation_failed, or dispatch_failed.
+    #>
+    [CmdletBinding()]
+    param(
+        [bool]$Ok = $false,
+        [int]$ExitCode = 0,
+        [bool]$TurnFailed = $false,
+        [AllowNull()][string[]]$Errors = @(),
+        [AllowNull()][string[]]$ErrorCodes = @(),
+        [AllowEmptyString()][string]$StderrText = ''
+    )
+
+    if ($Ok) {
+        return [pscustomobject]@{
+            failure_kind    = ''
+            quota_exhausted = $false
+            quota_detail    = ''
+        }
+    }
+
+    $terminalCodes = @('usage_limit_reached', 'usage_limit_exceeded', 'insufficient_quota', 'billing_hard_limit_reached')
+    $quotaPattern = '(?i)\b(usage_limit_reached|usage_limit_exceeded|insufficient_quota|billing_hard_limit_reached)\b|you(?:''|\u2019)?ve\s+hit\s+your\s+usage\s+limit|you\s+have\s+(?:hit|reached)\s+your\s+usage\s+limit|usage\s+limit\s+(?:has\s+been\s+)?reached|(?:weekly|five[- ]hour|5[- ]hour)\s+limit\s+(?:has\s+been\s+)?reached|exceeded\s+your\s+current\s+quota|quota\s+exceeded|credit\s+balance\s+is\s+too\s+low|out\s+of\s+(?:usage|credits|quota)'
+
+    $matchedCode = ''
+    foreach ($code in @($ErrorCodes)) {
+        if (-not [string]::IsNullOrWhiteSpace($code)) {
+            $trimmedCode = $code.Trim().ToLowerInvariant()
+            if ($terminalCodes -contains $trimmedCode) {
+                $matchedCode = $trimmedCode
+                break
+            }
+        }
+    }
+
+    $matchedDetail = ''
+    foreach ($err in @($Errors)) {
+        if (-not [string]::IsNullOrWhiteSpace($err) -and ($err -match $quotaPattern)) {
+            $matchedDetail = $err.Trim()
+            break
+        }
+    }
+
+    if (-not $matchedDetail -and -not [string]::IsNullOrWhiteSpace($StderrText)) {
+        foreach ($line in ($StderrText -split "\r?\n")) {
+            if (-not [string]::IsNullOrWhiteSpace($line) -and ($line -match $quotaPattern)) {
+                $matchedDetail = $line.Trim()
+                break
+            }
+        }
+    }
+
+    if ($matchedCode -or $matchedDetail) {
+        if (-not $matchedDetail) {
+            $matchedDetail = $matchedCode
+        }
+        if ($matchedDetail.Length -gt 300) {
+            $matchedDetail = $matchedDetail.Substring(0, 297) + '...'
+        }
+        return [pscustomobject]@{
+            failure_kind    = 'quota_exhausted'
+            quota_exhausted = $true
+            quota_detail    = $matchedDetail
+        }
+    }
+
+    $kind = if ($ExitCode -eq 0 -and -not $TurnFailed) { 'validation_failed' } else { 'dispatch_failed' }
+    return [pscustomobject]@{
+        failure_kind    = $kind
+        quota_exhausted = $false
+        quota_detail    = ''
     }
 }
 
@@ -1191,9 +1294,19 @@ function Invoke-CodexDispatch {
         }
     }
 
+    $stderrText = ''
+    if (-not $ok -and (Test-Path -LiteralPath $stderrPath)) {
+        $stderrText = [System.IO.File]::ReadAllText($stderrPath, $utf8NoBom)
+    }
+    $failureInfo = Get-CodexFailureClassification -Ok $ok -ExitCode $exitCode -TurnFailed $parsed.turn_failed `
+        -Errors $errors -ErrorCodes $parsed.error_codes -StderrText $stderrText
+
     $summary = [ordered]@{
         ok                   = [bool]$ok
         exit_code            = [int]$exitCode
+        failure_kind         = $failureInfo.failure_kind
+        quota_exhausted      = [bool]$failureInfo.quota_exhausted
+        quota_detail         = $failureInfo.quota_detail
         duration_sec         = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
         work_dir             = $resolvedWorkDir
         mode                 = $Mode
