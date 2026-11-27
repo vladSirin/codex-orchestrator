@@ -675,7 +675,7 @@ function codex {
     if ($Case -eq 'native-failed') {
         & cmd.exe /d /c 'echo codex fixture diagnostic 1>&2 & exit /b 7'
     } elseif ($Case -eq 'quota-exhausted') {
-        '{"type":"turn.failed","error":{"type":"usage_limit_reached","message":"You''ve hit your usage limit. Resets in 2h."}}'
+        '{"type":"turn.failed","error":{"type":"usage_limit_reached","message":"You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 27th, 2026 5:05 AM."}}'
         & cmd.exe /d /c 'echo You have hit your usage limit 1>&2 & exit /b 1'
     } else {
         $global:LASTEXITCODE = 0
@@ -851,6 +851,8 @@ foreach ($case in $dispatchCases) {
                     Assert-Equal $summary.exit_code 7 'records native exit code'
                     Assert-Equal $summary.failure_kind 'dispatch_failed' 'classifies generic native failure'
                     Assert-True (-not $summary.quota_exhausted) 'generic failure is not quota_exhausted'
+                    Assert-Equal $summary.quota_resets_at '' 'generic failure has empty quota_resets_at'
+                    Assert-True ($summary.completed_at -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$') 'records ISO-8601 completed_at'
                     Assert-True ((Get-Content -Raw -LiteralPath $summary.artifacts.stderr).Contains('codex fixture diagnostic')) 'captures native stderr'
                 }
                 'quota-exhausted' {
@@ -858,6 +860,8 @@ foreach ($case in $dispatchCases) {
                     Assert-Equal $summary.failure_kind 'quota_exhausted' 'classifies quota_exhausted'
                     Assert-True $summary.quota_exhausted 'sets quota_exhausted true'
                     Assert-True ($summary.quota_detail.Contains('usage limit')) 'captures quota_detail'
+                    Assert-True ($summary.quota_resets_at -match '^2026-11-27T05:05:00[+-]\d{2}:\d{2}$') 'parses quota_resets_at into ISO-8601 timestamp'
+                    Assert-True ($summary.completed_at -match '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$') 'records ISO-8601 completed_at on quota failure'
                     Assert-True (-not (Test-Path -LiteralPath $stateFile)) 'does not save state on quota failure'
                 }
             }
@@ -924,29 +928,58 @@ Invoke-Test 'Enum validation requires matching JSON types (rejects string "False
 }
 
 Invoke-Test 'Get-CodexFailureClassification distinguishes quota exhaustion from other failures and ignores successful runs' {
-    $okWithNoise = Get-CodexFailureClassification -Ok $true -ExitCode 0 -TurnFailed $false -StderrText "You've hit your usage limit"
+    $fixedRef = [DateTimeOffset]::Parse('2026-11-26T18:05:28+08:00', [System.Globalization.CultureInfo]::InvariantCulture)
+
+    $okWithNoise = Get-CodexFailureClassification -Ok $true -ExitCode 0 -TurnFailed $false -StderrText "You've hit your usage limit. Try again in 3 hours." -ReferenceTime $fixedRef
     Assert-Equal $okWithNoise.failure_kind '' 'successful run has empty failure_kind'
     Assert-True (-not $okWithNoise.quota_exhausted) 'successful run ignores stderr noise'
+    Assert-Equal $okWithNoise.quota_resets_at '' 'successful run leaves quota_resets_at empty'
 
-    $byCode = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -ErrorCodes @('usage_limit_reached')
+    $byCode = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -ErrorCodes @('usage_limit_reached') -ReferenceTime $fixedRef
     Assert-Equal $byCode.failure_kind 'quota_exhausted' 'detects usage_limit_reached code'
     Assert-True $byCode.quota_exhausted 'sets quota_exhausted from code'
     Assert-Equal $byCode.quota_detail 'usage_limit_reached' 'falls back to code when no text message'
+    Assert-Equal $byCode.quota_resets_at '' 'bare error code leaves quota_resets_at empty'
 
-    $byErrorMsg = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -Errors @("You've hit your usage limit. Try again in 3 hours.")
+    $byErrorMsg = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -Errors @("You've hit your usage limit. Try again in 3 hours.") -ReferenceTime $fixedRef
     Assert-Equal $byErrorMsg.failure_kind 'quota_exhausted' 'detects usage limit error text'
     Assert-True $byErrorMsg.quota_detail.Contains('Try again in 3 hours') 'preserves quota detail message'
+    Assert-Equal $byErrorMsg.quota_resets_at '2026-11-26T21:05:28+08:00' 'computes quota_resets_at from relative duration'
 
-    $byStderr = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $false -StderrText "Error: insufficient_quota - exceeded your current quota"
+    $byStderr = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $false -StderrText "Error: insufficient_quota - exceeded your current quota" -ReferenceTime $fixedRef
     Assert-Equal $byStderr.failure_kind 'quota_exhausted' 'detects insufficient_quota in stderr'
 
-    $authFail = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -Errors @('Authentication failed (401)')
+    $authFail = Get-CodexFailureClassification -Ok $false -ExitCode 1 -TurnFailed $true -Errors @('Authentication failed (401)') -ReferenceTime $fixedRef
     Assert-Equal $authFail.failure_kind 'dispatch_failed' 'non-quota error stays dispatch_failed'
     Assert-True (-not $authFail.quota_exhausted) 'non-quota error does not set quota_exhausted'
+    Assert-Equal $authFail.quota_resets_at '' 'non-quota failure leaves quota_resets_at empty'
 
-    $valFail = Get-CodexFailureClassification -Ok $false -ExitCode 0 -TurnFailed $false -Errors @('Output schema validation failed.')
+    $valFail = Get-CodexFailureClassification -Ok $false -ExitCode 0 -TurnFailed $false -Errors @('Output schema validation failed.') -ReferenceTime $fixedRef
     Assert-Equal $valFail.failure_kind 'validation_failed' 'exit 0 validation error is validation_failed'
     Assert-True (-not $valFail.quota_exhausted) 'validation error does not set quota_exhausted'
+}
+
+Invoke-Test 'Resolve-CodexQuotaResetAt parses observed Codex formats, rollovers, and rejects invalid inputs' {
+    $refNov = [DateTimeOffset]::Parse('2026-11-26T18:05:28+08:00', [System.Globalization.CultureInfo]::InvariantCulture)
+    $realCodexMsg = "You" + [char]0x2019 + "ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 27th, 2026 5:05 AM."
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail $realCodexMsg -ReferenceTime $refNov) '2026-11-27T05:05:00+08:00' 'parses live Codex ordinal date with curly apostrophe'
+
+    $refDec = [DateTimeOffset]::Parse('2026-12-31T22:00:00+08:00', [System.Globalization.CultureInfo]::InvariantCulture)
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Try again at Jan 1st, 5:05 AM.' -ReferenceTime $refDec) '2027-01-01T05:05:00+08:00' 'rolls year-less month+day across Dec 31 to Jan 1'
+
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Try again at 11:30 PM.' -ReferenceTime $refNov) '2026-11-26T23:30:00+08:00' 'keeps future time-only reset on same day'
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Try again at 5:05 AM.' -ReferenceTime $refNov) '2026-11-27T05:05:00+08:00' 'rolls past time-only reset to next day'
+
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Try again in 3 hours.' -ReferenceTime $refNov) '2026-11-26T21:05:28+08:00' 'parses hours duration'
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Try again in 2h 15m.' -ReferenceTime $refNov) '2026-11-26T20:20:28+08:00' 'parses compact 2h 15m duration'
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Resets in 1 day 2 hours 30 minutes.' -ReferenceTime $refNov) '2026-11-27T20:35:28+08:00' 'parses multi-unit day+hour+minute duration'
+
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Resets at 2026-11-27T00:00:00Z' -ReferenceTime $refNov) '2026-11-27T08:00:00+08:00' 'converts explicit UTC ISO-8601 reset to reference offset'
+
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'usage_limit_reached' -ReferenceTime $refNov) '' 'returns empty string for bare error code'
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Try again at Feb 30th, 2026 5:05 AM.' -ReferenceTime $refNov) '' 'rejects invalid calendar date cleanly'
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail 'Try again at 13:00 PM.' -ReferenceTime $refNov) '' 'rejects invalid 12-hour AM/PM time cleanly'
+    Assert-Equal (Resolve-CodexQuotaResetAt -Detail '' -ReferenceTime $refNov) '' 'returns empty string for empty detail'
 }
 
 Write-Host ""

@@ -443,6 +443,157 @@ function Parse-CodexEvents {
     }
 }
 
+function Resolve-CodexQuotaResetAt {
+    <#
+    .SYNOPSIS
+        Parse a Codex quota reset time or duration into an ISO-8601 timestamp string.
+    #>
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()][string]$Detail = '',
+        [Nullable[DateTimeOffset]]$ReferenceTime = $null
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Detail)) {
+        return ''
+    }
+
+    $hasExplicitRef = ($null -ne $ReferenceTime)
+    $now = if ($hasExplicitRef) { [DateTimeOffset]$ReferenceTime } else { [DateTimeOffset]::Now }
+    $invariant = [System.Globalization.CultureInfo]::InvariantCulture
+
+    $convertTo24Hour = {
+        param([int]$Hour, [int]$Minute, [int]$Second, [string]$AmPm)
+        if ($Minute -lt 0 -or $Minute -gt 59 -or $Second -lt 0 -or $Second -gt 59) {
+            return $null
+        }
+        if (-not [string]::IsNullOrWhiteSpace($AmPm)) {
+            if ($Hour -lt 1 -or $Hour -gt 12) {
+                return $null
+            }
+            $upper = $AmPm.ToUpperInvariant()
+            if ($upper -eq 'AM') {
+                $h = if ($Hour -eq 12) { 0 } else { $Hour }
+                return [pscustomobject]@{ hour = $h; minute = $Minute; second = $Second }
+            }
+            if ($upper -eq 'PM') {
+                $h = if ($Hour -eq 12) { 12 } else { $Hour + 12 }
+                return [pscustomobject]@{ hour = $h; minute = $Minute; second = $Second }
+            }
+            return $null
+        }
+        if ($Hour -lt 0 -or $Hour -gt 23) {
+            return $null
+        }
+        return [pscustomobject]@{ hour = $Hour; minute = $Minute; second = $Second }
+    }
+
+    $buildTimestamp = {
+        param([int]$Year, [int]$Month, [int]$Day, [int]$Hour, [int]$Minute, [int]$Second, [bool]$IsUtc)
+        $dt = [DateTime]::new($Year, $Month, $Day, $Hour, $Minute, $Second, [System.DateTimeKind]::Unspecified)
+        if ($IsUtc) {
+            return ([DateTimeOffset]::new($dt, [TimeSpan]::Zero)).ToOffset($now.Offset)
+        }
+        $offset = if ($hasExplicitRef) { $now.Offset } else { [System.TimeZoneInfo]::Local.GetUtcOffset($dt) }
+        return [DateTimeOffset]::new($dt, $offset)
+    }
+
+    # 1. Explicit ISO-8601 timestamp after reset phrasing.
+    $isoPattern = '(?i)\b(?:try\s+again|resets?|available\s+again|retry)\s+(?:at|after|on)\s+(?<iso>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))'
+    if ($Detail -match $isoPattern) {
+        $parsedIso = [DateTimeOffset]::MinValue
+        if ([DateTimeOffset]::TryParse($Matches['iso'], $invariant, [System.Globalization.DateTimeStyles]::RoundtripKind, [ref]$parsedIso)) {
+            return $parsedIso.ToOffset($now.Offset).ToString('yyyy-MM-ddTHH:mm:sszzz', $invariant)
+        }
+        return ''
+    }
+
+    # 2. Month + day (+ optional ordinal/year) + time (+ optional UTC/GMT).
+    $monthDatePattern = '(?i)\b(?:try\s+again|resets?|available\s+again|retry)(?:\s+(?:at|on|after))?\s+(?<month>Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(?<day>\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(?<year>\d{4}))?(?:,?\s+(?:at\s+)?|\s+at\s+)(?<hour>\d{1,2}):(?<minute>\d{2})(?::(?<second>\d{2}))?\s*(?<ampm>AM|PM)?\b(?:\s*(?<tz>UTC|GMT)\b)?'
+    if ($Detail -match $monthDatePattern) {
+        $monthMap = @{
+            jan = 1; january = 1; feb = 2; february = 2; mar = 3; march = 3
+            apr = 4; april = 4; may = 5; jun = 6; june = 6; jul = 7; july = 7
+            aug = 8; august = 8; sep = 9; sept = 9; september = 9
+            oct = 10; october = 10; nov = 11; november = 11; dec = 12; december = 12
+        }
+        $monthNum = $monthMap[$Matches['month'].ToLowerInvariant()]
+        $dayNum = [int]$Matches['day']
+        $secNum = if ($Matches['second']) { [int]$Matches['second'] } else { 0 }
+        $ampm = if ($Matches['ampm']) { [string]$Matches['ampm'] } else { '' }
+        $hms = & $convertTo24Hour ([int]$Matches['hour']) ([int]$Matches['minute']) $secNum $ampm
+        if ($null -eq $hms -or $null -eq $monthNum) {
+            return ''
+        }
+        $isUtc = -not [string]::IsNullOrWhiteSpace($Matches['tz'])
+        $hasYear = -not [string]::IsNullOrWhiteSpace($Matches['year'])
+        $yearNum = if ($hasYear) { [int]$Matches['year'] } else { if ($isUtc) { $now.UtcDateTime.Year } else { $now.Year } }
+        try {
+            $dto = & $buildTimestamp $yearNum $monthNum $dayNum $hms.hour $hms.minute $hms.second $isUtc
+            if (-not $hasYear -and $dto -lt $now.AddHours(-12)) {
+                $dto = & $buildTimestamp ($yearNum + 1) $monthNum $dayNum $hms.hour $hms.minute $hms.second $isUtc
+            }
+            return $dto.ToString('yyyy-MM-ddTHH:mm:sszzz', $invariant)
+        } catch {
+            return ''
+        }
+    }
+
+    # 3. Time-only on the same or next day.
+    $timeOnlyPattern = '(?i)\b(?:try\s+again|resets?|available\s+again|retry)\s+(?:at|after)\s+(?<hour>\d{1,2}):(?<minute>\d{2})(?::(?<second>\d{2}))?\s*(?<ampm>AM|PM)?\b(?:\s*(?<tz>UTC|GMT)\b)?'
+    if ($Detail -match $timeOnlyPattern) {
+        $secNum = if ($Matches['second']) { [int]$Matches['second'] } else { 0 }
+        $ampm = if ($Matches['ampm']) { [string]$Matches['ampm'] } else { '' }
+        $hms = & $convertTo24Hour ([int]$Matches['hour']) ([int]$Matches['minute']) $secNum $ampm
+        if ($null -eq $hms) {
+            return ''
+        }
+        $isUtc = -not [string]::IsNullOrWhiteSpace($Matches['tz'])
+        $baseDate = if ($isUtc) { $now.UtcDateTime.Date } else { $now.Date }
+        try {
+            $dto = & $buildTimestamp $baseDate.Year $baseDate.Month $baseDate.Day $hms.hour $hms.minute $hms.second $isUtc
+            if ($dto -le $now) {
+                $nextDate = $baseDate.AddDays(1)
+                $dto = & $buildTimestamp $nextDate.Year $nextDate.Month $nextDate.Day $hms.hour $hms.minute $hms.second $isUtc
+            }
+            return $dto.ToString('yyyy-MM-ddTHH:mm:sszzz', $invariant)
+        } catch {
+            return ''
+        }
+    }
+
+    # 4. Relative duration (e.g. "in 3 hours", "in 2h 15m", "in 1 day 2 hours 30 minutes").
+    $durationPattern = '(?i)\b(?:try\s+again|resets?|available\s+again|retry)\s+in\s+(?<dur>(?:\d+\s*(?:days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)(?:\s*(?:,|and)?\s*)?)+)'
+    if ($Detail -match $durationPattern) {
+        $unitMatches = [regex]::Matches($Matches['dur'], '(?i)(?<val>\d+)\s*(?<unit>days?|d|hours?|hrs?|hr|h|minutes?|mins?|min|m|seconds?|secs?|sec|s)\b')
+        if ($unitMatches.Count -gt 0) {
+            try {
+                $span = [TimeSpan]::Zero
+                foreach ($m in $unitMatches) {
+                    $val = [int]$m.Groups['val'].Value
+                    $unit = $m.Groups['unit'].Value.ToLowerInvariant()
+                    if ($unit -match '^d') {
+                        $span = $span.Add([TimeSpan]::FromDays($val))
+                    } elseif ($unit -match '^h') {
+                        $span = $span.Add([TimeSpan]::FromHours($val))
+                    } elseif ($unit -match '^m') {
+                        $span = $span.Add([TimeSpan]::FromMinutes($val))
+                    } elseif ($unit -match '^s') {
+                        $span = $span.Add([TimeSpan]::FromSeconds($val))
+                    }
+                }
+                if ($span -gt [TimeSpan]::Zero) {
+                    return $now.Add($span).ToString('yyyy-MM-ddTHH:mm:sszzz', $invariant)
+                }
+            } catch {
+                return ''
+            }
+        }
+    }
+
+    return ''
+}
+
 function Get-CodexFailureClassification {
     <#
     .SYNOPSIS
@@ -455,7 +606,8 @@ function Get-CodexFailureClassification {
         [bool]$TurnFailed = $false,
         [AllowNull()][string[]]$Errors = @(),
         [AllowNull()][string[]]$ErrorCodes = @(),
-        [AllowEmptyString()][string]$StderrText = ''
+        [AllowEmptyString()][string]$StderrText = '',
+        [Nullable[DateTimeOffset]]$ReferenceTime = $null
     )
 
     if ($Ok) {
@@ -463,6 +615,7 @@ function Get-CodexFailureClassification {
             failure_kind    = ''
             quota_exhausted = $false
             quota_detail    = ''
+            quota_resets_at = ''
         }
     }
 
@@ -501,6 +654,7 @@ function Get-CodexFailureClassification {
         if (-not $matchedDetail) {
             $matchedDetail = $matchedCode
         }
+        $resetsAt = Resolve-CodexQuotaResetAt -Detail $matchedDetail -ReferenceTime $ReferenceTime
         if ($matchedDetail.Length -gt 300) {
             $matchedDetail = $matchedDetail.Substring(0, 297) + '...'
         }
@@ -508,6 +662,7 @@ function Get-CodexFailureClassification {
             failure_kind    = 'quota_exhausted'
             quota_exhausted = $true
             quota_detail    = $matchedDetail
+            quota_resets_at = $resetsAt
         }
     }
 
@@ -516,6 +671,7 @@ function Get-CodexFailureClassification {
         failure_kind    = $kind
         quota_exhausted = $false
         quota_detail    = ''
+        quota_resets_at = ''
     }
 }
 
@@ -1298,8 +1454,9 @@ function Invoke-CodexDispatch {
     if (-not $ok -and (Test-Path -LiteralPath $stderrPath)) {
         $stderrText = [System.IO.File]::ReadAllText($stderrPath, $utf8NoBom)
     }
+    $completedAt = [DateTimeOffset]::Now
     $failureInfo = Get-CodexFailureClassification -Ok $ok -ExitCode $exitCode -TurnFailed $parsed.turn_failed `
-        -Errors $errors -ErrorCodes $parsed.error_codes -StderrText $stderrText
+        -Errors $errors -ErrorCodes $parsed.error_codes -StderrText $stderrText -ReferenceTime $completedAt
 
     $summary = [ordered]@{
         ok                   = [bool]$ok
@@ -1307,7 +1464,9 @@ function Invoke-CodexDispatch {
         failure_kind         = $failureInfo.failure_kind
         quota_exhausted      = [bool]$failureInfo.quota_exhausted
         quota_detail         = $failureInfo.quota_detail
+        quota_resets_at      = $failureInfo.quota_resets_at
         duration_sec         = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+        completed_at         = $completedAt.ToString('yyyy-MM-ddTHH:mm:sszzz', [System.Globalization.CultureInfo]::InvariantCulture)
         work_dir             = $resolvedWorkDir
         mode                 = $Mode
         session_id           = $parsed.session_id
