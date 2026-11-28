@@ -12,20 +12,20 @@ Requires `PowerShell 7+` (`pwsh`, cross-platform) or `Windows PowerShell 5.1`, p
 
 ## Components
 
-- [Host routing rules](rules/AGENTS.md) and the [orchestration skill](skills/codex-orchestrator/SKILL.md)
+- [Host routing rules](rules/AGENTS.md), [orchestration skill](skills/codex-orchestrator/SKILL.md), and [pre-review adversarial check](skills/pre-review-adversarial-check/SKILL.md)
 - [PowerShell dispatcher](skills/codex-orchestrator/scripts/codex-dispatch.ps1) and [test suite](skills/codex-orchestrator/scripts/test-codex-dispatch.ps1)
 - [Two-Axis review schema](skills/codex-orchestrator/schemas/two-axis-review.schema.json) and [adversarial review template](skills/codex-orchestrator/prompts/adversarial-review.md)
 
 ## Workflow
 
 1. Read the active repository's `AGENTS.md` / `CLAUDE.md` and workflow plugin instructions. They define spec and ticket gates, invariant paths, coding rules, preflight validators, and review-evidence formats.
-2. For a non-trivial plan, start a fresh `read-only` Codex job using `-Model latest-astra -ReasoningEffort high`, the user's verbatim request, and neutral context. Draft the host plan independently and compare both plans. The `latest-astra` alias resolves through the local Codex model cache.
-3. Delegate one implementation, research, or review job per run. Use a brief with `<task>`, `<scope>`, `<constraints>`, `<verification_loop>`, `<grounding_rules>`, and `<structured_output_contract>`. Prefer exact paths, symbols, and commands over large pasted files. Delegate a one- or two-file script or source change after more than two edit/test cycles in the same session. Keep interactive GUI and hardware MCP servers host-owned unless explicitly configured otherwise.
-4. Inspect the actual changes and run the project's checks independently. If `failure_kind == "quota_exhausted"`, warn the user prominently (quoting `quota_detail` verbatim and reporting `quota_resets_at` when present), inspect workspace/VCS state for any partial edits, and take over directly in the host until `quota_resets_at` (or 60 minutes after `completed_at` if empty), then automatically resume dispatching Codex once current local time passes that point (unless the user explicitly asks to retry earlier or keep skipping it). For all other dispatch or output failures, report the failure and actionable stderr, then stop without falling back to host implementation. Quote Codex's evidence verbatim and retain its observation and inference labels.
-5. Start Round 1 with a fresh `read-only` Codex review at `xhigh`. Use **Dual-Layer** review for source code and governance or invariant files, including `AGENTS.md`, `CLAUDE.md`, CI/validation scripts, build/project manifests, and repository-defined invariant paths. Add independent host Standards and Spec review on the same pinned evidence. Use **Codex-Only** for non-invariant docs, scratch/spec cleanups, routine Markdown, and standalone helper/automation scripts. Run required docs alignment in read-only Codex.
-6. Verify each BLOCKING finding before resuming implementation. Run at most two automatic fix rounds. Resume the original reviewer for affected axes. Include the originating host reviewer for host blockers, and re-engage the host if fixes add source files or change public signatures or architecture. Hand back separate Standards and Spec results and the verification evidence.
+2. For a non-trivial plan, keep **Dual Planning**: start a fresh `read-only` Codex job using `-Model latest-astra -ReasoningEffort high`, the user's verbatim request, and neutral context. Draft the host plan independently and compare both plans. The `latest-astra` alias resolves through the local Codex model cache (falling back to `gpt-6.2-astra` if missing or unreadable).
+3. Keep quick lookups and routine 1–2 file edits in the host (escalating any routine 1–2 file host edit after more than two edit/test cycles in the same session). Delegate multi-file codebase exploration and log-heavy bug triage (`research`, returning a compact anchor-cited dossier), spec/ticket/doc first-pass drafting, test authoring, core or invariant changes, 3+ file refactors (plus 1–2 file changes requiring test authoring or spec/doc drafting), and substantial helper/tooling work (`implement`, running linters, tests, and self-checks before handback) to Codex instead of spawning host coding, debugging, or research subagents — reserve host subagents for clean Dual-Layer Standards & Spec review and host-owned GUI/browser tasks. When live triage expands to 3+ files or crosses hosts/processes, pause, split unrelated fixes if feasible, and run read-only Codex planning before more edits. Use a brief with `<task>`, `<scope>`, `<constraints>`, `<verification_loop>`, `<grounding_rules>`, and `<structured_output_contract>`. Keep interactive GUI and hardware MCP servers host-owned unless explicitly configured otherwise.
+4. Inspect the actual changes and run the project's checks independently. If `failure_kind == "quota_exhausted"`, warn the user prominently (quoting `quota_detail` verbatim and reporting `quota_resets_at` when present), inspect workspace/VCS state for any partial edits, and take over directly in the host until `quota_resets_at` (or 60 minutes after `completed_at` if empty), then automatically resume dispatching Codex once current local time passes that point (unless the user explicitly asks to retry earlier or keep skipping it). For all other dispatch or output failures, report the failure and actionable stderr, then stop without falling back to host implementation (if `stderr.log` reports `already has an active writer` on a resumed thread, stop automatic recovery if the failed run reported a mismatched or conflicting thread; otherwise wait for the active writer to finish and retry with explicit `-SessionId` using the original requested or previously verified session UUID rather than `-ResumeLast`, or start a fresh session with a separate `-StateFile` only for `read-only` or isolated-workspace runs). Quote Codex's evidence verbatim and retain its observation and inference labels.
+5. Start Round 1 with a fresh `read-only` Codex review inheriting Codex defaults. Use **Dual-Layer** review for source code and governance or invariant files, including `AGENTS.md`, `CLAUDE.md`, CI/validation scripts, build/project manifests, and repository-defined invariant paths. Add independent host Standards and Spec review on the same pinned evidence, requiring host reviewers to run applicable adversarial boundary probes within authorized read-only scope (recording any unrun probes) and verify material doc claims against exact branch behavior. Use **Codex-Only** for non-invariant docs, scratch/spec cleanups, routine Markdown, and standalone helper/automation scripts. Run required docs alignment in read-only Codex.
+6. Verify each BLOCKING finding before resuming implementation. Run at most **two automatic fix rounds** (two repair passes after Round 1), resuming the original read-only reviewer for affected axes after each repair pass (including the final Round 3 check after the second repair). Include the originating host reviewer for host blockers or unverified probes, and re-engage the host if fixes add source files or change public signatures or architecture. If blockers still remain after two automatic fix rounds, stop automatic edits: update applicable `pre-review-adversarial-check` invariants first, report remaining blockers, and await user direction before any further host edits, re-planning repair, or `workspace-write` delegation. Hand back separate Standards and Spec results and the verification evidence.
 
-Use `xhigh` for core code and invariant implementation and all reviews, `high` for non-invariant docs and cleanups, helper scripts, tooling, and deep research, and `medium` for quick lookups and simple single-script tweaks. The dispatcher uses the configured Codex effort if you omit `-ReasoningEffort`. Fresh `workspace-write` uses `--approve-for-me` by default. Use `-StrictSandbox` for `-s workspace-write`.
+Dual Planning uses `-Model latest-astra -ReasoningEffort high`. Other substantive jobs (`implement`, `research`, and `review`) inherit Codex's configured defaults whenever `-Model` and `-ReasoningEffort` are omitted. Pass `-ReasoningEffort medium` only for chores (quick lookups, routine doc cleanups, simple script tweaks, tiny doc-only delta re-checks). Fresh `workspace-write` uses `--approve-for-me` by default. Use `-StrictSandbox` for `-s workspace-write`.
 
 ## Workspace and VCS
 
@@ -48,26 +48,26 @@ $skill = (Resolve-Path ./skills/codex-orchestrator).Path
 $dispatch = Join-Path $skill 'scripts/codex-dispatch.ps1'
 $schema = Join-Path $skill 'schemas/two-axis-review.schema.json'
 
-# Git implementation on a prepared named branch.
+# Git implementation on a prepared named branch (inherits Codex defaults).
 pwsh -NoProfile -File $dispatch -WorkDir 'C:\work\git-project' `
-  -Mode workspace-write -Role implement -ReasoningEffort xhigh -PromptFile 'C:\Temp\git-implementation.md'
+  -Mode workspace-write -Role implement -PromptFile 'C:\Temp\git-implementation.md'
 
 # Perforce implementation in a prepared named pending changelist.
 pwsh -NoProfile -File $dispatch -WorkDir 'C:\work\p4-project' `
-  -Mode workspace-write -Role implement -ReasoningEffort xhigh -Changelist '4801' `
+  -Mode workspace-write -Role implement -Changelist '4801' `
   -PromptFile 'C:\Temp\p4-implementation.md'
 
-# Non-VCS research.
+# Non-VCS chore research lookup (-ReasoningEffort medium).
 pwsh -NoProfile -File $dispatch -WorkDir 'C:\work\local-files' `
-  -Mode read-only -Role research -ReasoningEffort high -PromptFile 'C:\Temp\research.md'
+  -Mode read-only -Role research -ReasoningEffort medium -PromptFile 'C:\Temp\research.md'
 
-# Fresh structured review on the Git branch.
+# Fresh structured review on the Git branch (inherits Codex defaults).
 pwsh -NoProfile -File $dispatch -WorkDir 'C:\work\git-project' -Mode read-only `
-  -Role review -ReasoningEffort xhigh -PromptFile 'C:\Temp\review.md' -OutputSchema $schema
+  -Role review -PromptFile 'C:\Temp\review.md' -OutputSchema $schema
 
 # Resume that review with a targeted delta.
 pwsh -NoProfile -File $dispatch -WorkDir 'C:\work\git-project' -Mode read-only `
-  -Role review -ReasoningEffort xhigh -ResumeLast -PromptFile 'C:\Temp\review-delta.md' -OutputSchema $schema
+  -Role review -ResumeLast -PromptFile 'C:\Temp\review-delta.md' -OutputSchema $schema
 ```
 
 For an adversarial review, copy the [prompt template](skills/codex-orchestrator/prompts/adversarial-review.md) into your brief. Fill `{{TARGET_LABEL}}`, `{{USER_FOCUS}}`, and `{{CONTEXT_AND_DIFF}}`. Use `-OutputSchema` for a structured review, or run it as a Markdown review.
@@ -87,6 +87,7 @@ Open [Codex Orchestrator](customization://codex-orchestrator) in Antigravity Cus
 
 | Version | Date | Summary |
 | --- | --- | --- |
+| 1.6.0 | 2026-11-28 | Bundled `pre-review-adversarial-check`, shifted multi-file research dossiers, doc/test drafting, and coding/debugging work from host subagents to Codex while keeping small 1–2 file edits and Dual Planning (`-Model latest-astra -ReasoningEffort high`) in Antigravity, switched substantive non-planning jobs to inherit Codex defaults (reserving `-ReasoningEffort medium` for chores), and documented concurrent thread-resume lock handling. |
 | 1.5.0 | 2026-11-27 | Added quota reset timestamp parsing (`quota_resets_at`, `completed_at`) in `codex-dispatch.ps1` and replaced permanent session-long host takeover with reset-aware cooldown and automatic Codex resumption. |
 | 1.4.0 | 2026-11-26 | Added `quota_exhausted` failure classification (`failure_kind`, `quota_exhausted`, `quota_detail`) in `codex-dispatch.ps1` and automatic host takeover with prominent user warning when Codex usage quota is exhausted. |
 | 1.3.0 | 2026-11-25 | Made the workflow project-agnostic with Git, Perforce, and non-VCS recipes. Added structured review output, scoped resume, adversarial review, XML briefs, and host failure and evidence rules. |
