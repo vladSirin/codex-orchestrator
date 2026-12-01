@@ -10,6 +10,7 @@ Use the target and focus to prioritize your investigation. Review the pinned cha
 
 <constraints>
 Review only. Keep the workspace and VCS state read-only. Ignore pure style and naming nits. Prioritize races, stale state, re-entrancy, partial failures, broken invariants, rollback and migration hazards, and edge inputs.
+Calibrate severity to the feature's stated criticality and trust model: reserve BLOCKING for realistic runtime or contract failures (wrong results under normal or concurrent execution, data loss, security or invariant violations, regressions on real inputs). Classify synthetic fault-injection against trusted local producer logs or one-time preview migrations on non-billing informational features as WARNING unless the spec explicitly requires adversarial input hardening; always state whether a trigger occurs in normal execution or only under synthetic external file mutation. When reporting a parser or schema validation gap, sweep and enumerate the full input class (malformed framing/JSON, non-object roots, missing type or required keys, empty objects, type mismatches, non-monotonic counters) in one consolidated Round 1 finding rather than peeling one permutation per round.
 </constraints>
 
 <grounding_rules>
