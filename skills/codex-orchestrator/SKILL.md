@@ -85,6 +85,8 @@ Hand back the verified changes, independent check results, separate Standards an
 
 ## Dispatcher recipes
 
+The session usage hook shows tokens and estimated USD every five explicit user turns. For an on-demand report, run [session-usage.ps1](./scripts/session-usage.ps1) with `-ConversationId` and the direct `-TranscriptPath`.
+
 Run these from the skill directory, or use absolute paths. Omit `-ReasoningEffort` and `-Model` to inherit Codex defaults; add `-ReasoningEffort medium` for chores.
 
 ```powershell
