@@ -649,17 +649,45 @@ Invoke-Test 'README and skill document unconditional session and turn evidence' 
 $dispatchFixtureScript = @'
 param($Dispatch, $Schema, $Case, $SavedSessionId, $FreshSessionId)
 
+$env:ANTIGRAVITY_CONVERSATION_ID = $null
+$env:CODEX_ORCHESTRATOR_DATA_DIR = Join-Path $PSScriptRoot 'unused-data'
+$env:CODEX_HOME = Join-Path $PSScriptRoot 'codex-home'
+$fixtureUsageDir = Join-Path $PSScriptRoot 'usage'
+$resumeUsage = $Case -eq 'resume-valid' -or $Case -like 'resume-usage-*'
+$trackUsage = $resumeUsage -or $Case -in @('valid', 'malformed', 'native-failed', 'usage-blocked', 'usage-failed-turn',
+    'usage-env', 'usage-relative', 'usage-throw')
+$rollout = $null
+if ($resumeUsage) {
+    $sessionsDir = Join-Path $env:CODEX_HOME 'sessions'
+    $null = [IO.Directory]::CreateDirectory($sessionsDir)
+    $rollout = Join-Path $sessionsDir "rollout-$SavedSessionId.jsonl"
+    $before = if ($Case -eq 'resume-valid') { 1576586 } else { 100 }
+    [IO.File]::WriteAllLines($rollout, [string[]]@(
+        '{"type":"turn_context","payload":{"turn_id":"prior","model":"gpt-6.2-sol"}}'
+        ('{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":' + $before + '}}}}')
+    ))
+}
+
 function p4 { $global:LASTEXITCODE = 1 }
 function git { $global:LASTEXITCODE = 1 }
 function codex {
     [System.IO.File]::AppendAllText((Join-Path $PSScriptRoot 'codex-invocations.log'), "called`n")
+    if ($trackUsage -and $Case -ne 'usage-blocked') {
+        $pendingDir = Join-Path $fixtureUsageDir 'usage-v1/fixture_1/receipts'
+        if ([IO.Directory]::Exists($pendingDir)) {
+            $pending = Get-ChildItem -LiteralPath $pendingDir -File | Get-Content -Raw
+            [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'pre-launch-receipt.json'), $pending)
+            [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'dispatcher-pid.txt'), [string]$PID)
+        }
+    }
+    if ($Case -eq 'usage-throw') { throw 'fixture execution exception' }
     $lastMessage = $args[[Array]::IndexOf($args, '-o') + 1]
     if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'message.json')) {
         [System.IO.File]::Copy((Join-Path $PSScriptRoot 'message.json'), $lastMessage)
     }
     if ($Case -notin @('resume-missing', 'resume-empty')) {
         $thread = switch ($Case) {
-            'resume-valid' { $args[2] }
+            { $resumeUsage } { $args[2] }
             'resume-mismatch' { $FreshSessionId }
             'resume-uuid' {
                 [System.IO.File]::WriteAllText((Join-Path $PSScriptRoot 'codex-selector.txt'), $args[2])
@@ -669,7 +697,35 @@ function codex {
         }
         '{"type":"thread.started","thread_id":"' + $thread + '"}'
     }
-    if ($Case -notin @('resume-empty', 'incomplete-turn', 'quota-exhausted')) {
+    if ($resumeUsage) {
+        $after = switch ($Case) {
+            'resume-valid' { 2891970 }
+            'resume-usage-late-prior' { 170 }
+            'resume-usage-no-turn' { 120 }
+            default { 500 }
+        }
+        if ($Case -eq 'resume-usage-late-prior') {
+            [IO.File]::AppendAllText($rollout,
+                '{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":150}}}}' + "`n")
+        }
+        if ($Case -ne 'resume-usage-no-turn') {
+            [IO.File]::AppendAllLines($rollout, [string[]]@(
+                '{"type":"turn_context","payload":{"turn_id":"turn-2","model":"gpt-6.2-astra"}}'
+                ('{"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":' + $after + '}}}}')
+            ))
+        }
+        '{"type":"turn.started"}'
+        if ($Case -eq 'resume-usage-failed') {
+            '{"type":"turn.failed","error":{"message":"resumed fixture failed"}}'
+        } else {
+            $stdoutTokens = if ($Case -eq 'resume-usage-mismatch') { 120 } else { $after }
+            '{"type":"turn.completed","usage":{"input_tokens":' + $stdoutTokens + ',"cached_input_tokens":0,"output_tokens":0}}'
+        }
+    } elseif ($Case -eq 'usage-failed-turn') {
+        '{"type":"turn.failed","turn_id":"turn-1","usage":{"input_tokens":1000,"output_tokens":200},"message":"failed fixture turn"}'
+    } elseif ($trackUsage) {
+        '{"type":"turn.completed","turn_id":"turn-1","usage":{"input_tokens":1000,"output_tokens":200}}'
+    } elseif ($Case -notin @('resume-empty', 'incomplete-turn', 'quota-exhausted')) {
         '{"type":"turn.completed"}'
     }
     if ($Case -eq 'native-failed') {
@@ -677,6 +733,8 @@ function codex {
     } elseif ($Case -eq 'quota-exhausted') {
         '{"type":"turn.failed","error":{"type":"usage_limit_reached","message":"You\u2019ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Nov 27th, 2026 5:05 AM."}}'
         & cmd.exe /d /c 'echo You have hit your usage limit 1>&2 & exit /b 1'
+    } elseif ($Case -eq 'resume-usage-failed') {
+        $global:LASTEXITCODE = 1
     } else {
         $global:LASTEXITCODE = 0
     }
@@ -691,7 +749,24 @@ $options = @{
     StateFile = Join-Path $PSScriptRoot 'state.json'
 }
 if ($Schema) { $options.OutputSchema = $Schema }
-if ($Case -in @('resume-valid', 'resume-missing', 'resume-empty') -or $Case -like 'invalid-saved-*') {
+if ($trackUsage -or $Case -eq 'usage-dry') {
+    $options.UsageDataDir = $fixtureUsageDir
+    if ($Case -eq 'usage-env') {
+        $env:ANTIGRAVITY_CONVERSATION_ID = 'fixture:1'
+    } else {
+        $options.ConversationId = 'fixture:1'
+    }
+    if ($Case -eq 'usage-blocked') {
+        [IO.File]::WriteAllText($fixtureUsageDir, 'file where a directory would be needed')
+    }
+    if ($Case -eq 'usage-dry') { $options.DryRun = $true }
+    if ($Case -eq 'usage-relative') {
+        $options.Remove('UsageDataDir')
+        $env:CODEX_ORCHESTRATOR_DATA_DIR = 'relative-usage'
+        Set-Location -LiteralPath $PSScriptRoot
+    }
+}
+if ($resumeUsage -or $Case -in @('resume-missing', 'resume-empty') -or $Case -like 'invalid-saved-*') {
     $options.ResumeLast = $true
 } elseif ($Case -eq 'resume-mismatch') {
     $options.SessionId = $SavedSessionId
@@ -700,8 +775,14 @@ if ($Case -in @('resume-valid', 'resume-missing', 'resume-empty') -or $Case -lik
 } elseif ($Case -like 'invalid-explicit-*') {
     $options.SessionId = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot 'selector.txt'))
 }
-& $Dispatch @options
-exit $LASTEXITCODE
+try {
+    & $Dispatch @options
+    exit $LASTEXITCODE
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    [Console]::Error.WriteLine($_.ScriptStackTrace)
+    exit 1
+}
 '@
 
 $validReview = '{"standards_verdict":"GREEN","spec_verdict":"GREEN","summary":"Observed check passed","findings":[{"axis":"Standards","severity":"INFO","title":"Finding","anchor":"file: symbol","evidence_chain":{"artifact_revision":"rev","trigger_or_contract":"","failure_path":"","consequence":""},"confidence":0.5,"recommendation":"Retest"}],"docs_alignment":{"status":"not-applicable","notes":""},"next_steps":["Verify"]}'
@@ -725,6 +806,11 @@ $dispatchCases = @(
     @{ Name = 'empty-recommendation'; Message = $validReview.Replace('"Retest"', '""'); Exit = 1; Error = 'recommendation'; Session = '' }
     @{ Name = 'empty-next-step'; Message = $validReview.Replace('"Verify"', '""'); Exit = 1; Error = 'next_steps[0]'; Session = '' }
     @{ Name = 'resume-valid'; Message = $validReview; Exit = 0; Session = $savedSessionId }
+    @{ Name = 'resume-usage-match'; Message = $validReview; Exit = 0; Session = $savedSessionId; Coverage = 'complete'; Delta = 400 }
+    @{ Name = 'resume-usage-mismatch'; Message = $validReview; Exit = 0; Session = $savedSessionId; Coverage = 'partial'; Delta = 0 }
+    @{ Name = 'resume-usage-failed'; Message = $validReview; Exit = 1; Session = $savedSessionId; Coverage = 'partial'; Delta = 0; Error = 'resumed fixture failed' }
+    @{ Name = 'resume-usage-late-prior'; Message = $validReview; Exit = 0; Session = $savedSessionId; Coverage = 'partial'; Delta = 0 }
+    @{ Name = 'resume-usage-no-turn'; Message = $validReview; Exit = 0; Session = $savedSessionId; Coverage = 'partial'; Delta = 0 }
     @{ Name = 'resume-mismatch'; Message = $validReview; Exit = 1; Error = $freshSessionId; Session = $savedSessionId }
     @{ Name = 'resume-missing'; Message = $validReview; Exit = 1; Error = 'thread.started'; Session = $savedSessionId }
     @{ Name = 'resume-empty'; Message = $validReview; Exit = 1; Error = 'thread.started'; Session = $savedSessionId }
@@ -743,10 +829,16 @@ $dispatchCases = @(
     @{ Name = 'confidence-under-minimum'; Message = $validReview.Replace('0.5', '-0.000000000000000000000000000001'); Exit = 1; Error = 'schema minimum'; Session = '' }
     @{ Name = 'integer-precision-loss'; Schema = $integerSchema; Message = '{"count":79228162514264337593543950336}'; Exit = 1; Error = 'precision'; Session = '' }
     @{ Name = 'quota-exhausted'; Exit = 1; Error = 'usage limit'; Session = '' }
+    @{ Name = 'usage-blocked'; Message = $validReview; Exit = 0; Session = $freshSessionId }
+    @{ Name = 'usage-env'; Message = $validReview; Exit = 0; Session = $freshSessionId }
+    @{ Name = 'usage-dry'; Exit = 0 }
+    @{ Name = 'usage-failed-turn'; Message = $validReview; Exit = 1; Error = 'failed fixture turn'; Session = '' }
+    @{ Name = 'usage-relative'; Message = $validReview; Exit = 0; Session = $freshSessionId }
+    @{ Name = 'usage-throw'; Exit = 1 }
 )
 
 foreach ($case in $dispatchCases) {
-    Invoke-Test "Non-dry dispatch fixture: $($case.Name)" {
+    Invoke-Test "Dispatch fixture: $($case.Name)" {
         $tempDir = New-TestDirectory
         try {
             $runner = Join-Path $tempDir 'run-fixture.ps1'
@@ -803,11 +895,41 @@ foreach ($case in $dispatchCases) {
                 return
             }
 
-            $raw = & $testShell @shellOptions @runnerArgs
-            Assert-Equal $LASTEXITCODE $case.Exit 'returns the expected exit code'
+            $diagnosticsPath = Join-Path $tempDir 'dispatcher.stderr'
+            $previousEap = $ErrorActionPreference
+            try {
+                $ErrorActionPreference = 'Continue'
+                $raw = & $testShell @shellOptions @runnerArgs 2> $diagnosticsPath
+                $dispatchExit = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $previousEap
+            }
+            if ($dispatchExit -ne $case.Exit) {
+                $diagnostics = Get-Content -Raw -LiteralPath $diagnosticsPath
+                throw "Expected dispatch exit $($case.Exit), got $dispatchExit. Stderr: $diagnostics Stdout: $($raw -join ' ')"
+            }
+            $usageDir = Join-Path $tempDir 'usage'
+            if ($case.Name -eq 'usage-throw') {
+                $diagnostics = Get-Content -Raw -LiteralPath $diagnosticsPath
+                Assert-True ($diagnostics -match 'fixture execution exception') 'preserves execution error'
+                Assert-True (-not ($raw -join ' ')) 'unexpected exception still emits no dispatch summary'
+                $receiptPath = Get-ChildItem -File -LiteralPath (Join-Path $usageDir 'usage-v1/fixture_1/receipts')
+                $receipt = Get-Content -Raw -LiteralPath $receiptPath.FullName | ConvertFrom-Json
+                Assert-Equal $receipt.status 'failed' 'execution exception finalizes the pending receipt'
+                Assert-Equal $receipt.coverage 'partial' 'execution exception records partial coverage'
+                Assert-Equal $receipt.delta.input_tokens 0 'execution exception carries no tokens'
+                return
+            }
             $summary = ConvertFrom-CodexJson -Text ($raw -join "`n")
+            if ($case.Name -eq 'usage-dry') {
+                Assert-True $summary.dry_run 'dry run summary'
+                Assert-True (-not (Test-Path -LiteralPath $usageDir)) 'dry run writes no usage'
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $tempDir 'codex-invocations.log'))) 'does not invoke Codex'
+                return
+            }
             Assert-Equal $summary.ok ($case.Exit -eq 0) 'records dispatch status'
-            Assert-Equal $summary.resumed_from_last ($case.Name -in @('resume-valid', 'resume-missing', 'resume-empty')) 'records automatic resume'
+            Assert-Equal $summary.resumed_from_last ($case.Name -in @('resume-valid', 'resume-missing', 'resume-empty') -or
+                $case.Name -like 'resume-usage-*') 'records automatic resume'
             Assert-Equal $summary.output_schema $fixtureSchemaPath 'records the schema used'
             Assert-Equal $summary.role 'review' 'records the review role'
             Assert-Equal $summary.state_key $key 'records the session key'
@@ -830,6 +952,49 @@ foreach ($case in $dispatchCases) {
                 if ($originalState) {
                     Assert-Equal ([System.IO.File]::ReadAllText($stateFile)) $originalState 'failed resume leaves the state file unchanged'
                 }
+            }
+            if ($case.ContainsKey('Coverage') -or
+                $case.Name -in @('valid', 'malformed', 'native-failed', 'resume-valid', 'usage-env', 'usage-failed-turn')) {
+                $pending = Get-Content -Raw -LiteralPath (Join-Path $tempDir 'pre-launch-receipt.json') | ConvertFrom-Json
+                Assert-Equal $pending.status 'pending' 'receipt exists before Codex starts'
+                $receipts = @(Get-ChildItem -File -LiteralPath (Join-Path $usageDir 'usage-v1/fixture_1/receipts'))
+                Assert-Equal $receipts.Count 1 'one finalized receipt'
+                $receipt = Get-Content -Raw -LiteralPath $receipts[0].FullName | ConvertFrom-Json
+                $status = if ($case.Exit -eq 0) { 'completed' } else { 'failed' }
+                Assert-Equal $receipt.status $status 'usage receipt follows dispatch result'
+                $coverage = if ($case.ContainsKey('Coverage')) { $case.Coverage } else { 'complete' }
+                Assert-Equal $receipt.coverage $coverage 'usage requires verified evidence even when dispatch succeeds'
+                if ($case.Name -eq 'valid') {
+                    Assert-True ($null -ne $pending.PSObject.Properties['pid']) 'pending receipt has the dispatcher PID'
+                    Assert-Equal $pending.pid ([int](Get-Content -Raw -LiteralPath (Join-Path $tempDir 'dispatcher-pid.txt'))) 'pending receipt identifies its owning process'
+                    Assert-Equal $pending.out_dir $summary.out_dir 'pending receipt identifies its output directory'
+                }
+                Assert-Equal $receipt.conversation_id 'fixture:1' 'original conversation ID'
+                if ($case.ContainsKey('Delta')) {
+                    Assert-Equal $receipt.delta.input_tokens $case.Delta 'resume credits only the verified delta'
+                    Assert-Equal $receipt.delta.output_tokens 0 'resume carries no unobserved output tokens'
+                    if ($receipt.coverage -eq 'complete') {
+                        Assert-Equal $receipt.turn_id 'turn-2' 'complete resume has a verified turn ID'
+                    }
+                } elseif ($case.Name -eq 'resume-valid') {
+                    Assert-Equal $receipt.delta.input_tokens 1315384 'subtracts pre-launch baseline'
+                    Assert-Equal $receipt.model 'gpt-6.2-astra' 'post-launch rollout model'
+                    Assert-Equal $receipt.turn_id 'turn-2' 'observed resumed turn'
+                } else {
+                    Assert-Equal $receipt.delta.input_tokens 1000 'measured input'
+                    Assert-Equal $receipt.delta.output_tokens 200 'measured output'
+                    Assert-Equal $receipt.turn_id 'turn-1' 'observed event turn'
+                }
+            } elseif ($case.Name -eq 'usage-blocked') {
+                $diagnostics = Get-Content -Raw -LiteralPath $diagnosticsPath
+                Assert-True ($diagnostics -match 'Warning: Could not .*usage') 'usage write failure goes to stderr'
+            } elseif ($case.Name -eq 'usage-relative') {
+                $diagnostics = Get-Content -Raw -LiteralPath $diagnosticsPath
+                Assert-True (($diagnostics -replace '\s+', ' ') -match "Warning: .*must be absolute paths: 'relative-usage'") `
+                    "relative path warning, stderr was: $diagnostics"
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $tempDir 'relative-usage'))) 'relative override creates no data'
+            } else {
+                Assert-True (-not (Test-Path -LiteralPath (Join-Path $tempDir 'unused-data'))) 'no conversation ID skips receipt tracking'
             }
             switch ($case.Name) {
                 'resume-uuid' {

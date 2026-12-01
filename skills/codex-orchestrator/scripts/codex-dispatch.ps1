@@ -17,7 +17,9 @@ param(
     [switch]$ResumeLast,
     [ValidateSet('', 'implement', 'review', 'plan', 'research')]
     [string]$Role = '',
-    [string]$StateFile = ''
+    [string]$StateFile = '',
+    [string]$ConversationId = '',
+    [string]$UsageDataDir = ''
 )
 
 Set-StrictMode -Version Latest
@@ -299,6 +301,8 @@ function Parse-CodexEvents {
     $errors = [System.Collections.Generic.List[string]]::new()
     $errorCodes = [System.Collections.Generic.List[string]]::new()
     $usage = $null
+    $measuredUsage = $null
+    $turnId = ''
     $turnCompleted = $false
     $turnFailed = $false
 
@@ -326,6 +330,14 @@ function Parse-CodexEvents {
             continue
         }
 
+        if ($ev.type -in @('turn.started', 'turn.completed', 'turn.failed') -and
+            $ev.PSObject.Properties['turn_id'] -and $ev.turn_id -is [string]) {
+            $turnId = $ev.turn_id
+        }
+        if ($ev.type -in @('turn.completed', 'turn.failed') -and $ev.PSObject.Properties['usage'] -and
+            $null -ne $ev.usage) {
+            $measuredUsage = $ev.usage
+        }
         switch ([string]$ev.type) {
             'thread.started' {
                 if ($ev.PSObject.Properties['thread_id'] -and $ev.thread_id -is [string] -and
@@ -438,6 +450,8 @@ function Parse-CodexEvents {
         errors                  = @($errors.ToArray())
         error_codes             = @($errorCodes.ToArray())
         usage                   = $usage
+        measured_usage          = $measuredUsage
+        turn_id                 = $turnId
         turn_completed          = $turnCompleted
         turn_failed             = $turnFailed
     }
@@ -1225,7 +1239,9 @@ function Invoke-CodexDispatch {
         [bool]$ResumeLast = $false,
         [string]$Role = '',
         [string]$StateFile = '',
-        [bool]$SessionIdSpecified = $false
+        [bool]$SessionIdSpecified = $false,
+        [string]$ConversationId = '',
+        [string]$UsageDataDir = ''
     )
 
     $hasPrompt = -not [string]::IsNullOrWhiteSpace($Prompt)
@@ -1365,79 +1381,123 @@ function Invoke-CodexDispatch {
     $vcsKind = Detect-VcsKind -WorkDir $resolvedWorkDir
     $beforeSnap = Get-VcsSnapshot -WorkDir $resolvedWorkDir -VcsKind $vcsKind
 
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $exitCode = 1
-    $prevEap = $ErrorActionPreference
-    $prevNativeEap = Get-Variable PSNativeCommandUseErrorActionPreference -ValueOnly -ErrorAction SilentlyContinue
-    Push-Location -LiteralPath $resolvedWorkDir
-    try {
-        $ErrorActionPreference = 'Continue'
-        $PSNativeCommandUseErrorActionPreference = $false
-        $promptText | & codex @codexArgs 1> $eventsPath 2> $stderrPath
-        $exitCode = $LASTEXITCODE
-    } finally {
-        $ErrorActionPreference = $prevEap
-        $PSNativeCommandUseErrorActionPreference = $prevNativeEap
-        $sw.Stop()
-        Pop-Location
-    }
-
-    $afterSnap = Get-VcsSnapshot -WorkDir $resolvedWorkDir -VcsKind $vcsKind
-    $vcsDelta = Compare-VcsSnapshots -VcsKind $vcsKind -Before $beforeSnap.entries -After $afterSnap.entries `
-        -Changelist $Changelist -BeforeOk $beforeSnap.snapshot_ok -AfterOk $afterSnap.snapshot_ok
-
-    $eventLines = if (Test-Path -LiteralPath $eventsPath) {
-        [System.IO.File]::ReadAllLines($eventsPath, $utf8NoBom)
-    } else {
-        @()
-    }
-    $parsed = Parse-CodexEvents -Lines $eventLines -FallbackSessionId $SessionId
-
-    $finalMessage = ''
-    if (Test-Path -LiteralPath $lastMessagePath) {
-        $finalMessage = [System.IO.File]::ReadAllText($lastMessagePath, $utf8NoBom)
-    }
-    if ([string]::IsNullOrWhiteSpace($finalMessage)) {
-        $finalMessage = $parsed.last_agent_message
-    }
-
-    $maxPreviewChars = 1500
-    $preview = if ($finalMessage.Length -gt $maxPreviewChars) {
-        $finalMessage.Substring(0, $maxPreviewChars) + "`n... [truncated; full message in $lastMessagePath]"
-    } else {
-        $finalMessage
-    }
-
-    $failedCommands = @($parsed.commands | Where-Object { $null -ne $_.exit_code -and [int]$_.exit_code -ne 0 })
-    $errors = @($parsed.errors)
-    $ok = ($exitCode -eq 0) -and $parsed.turn_completed -and (-not $parsed.turn_failed)
-    if (-not $parsed.turn_completed) {
-        $errors += 'Codex did not report turn.completed.'
-    }
-    if ($parsed.conflicting_session_ids) {
-        $errors += 'Codex emitted conflicting thread.started session IDs.'
-        $ok = $false
-    } elseif (-not [string]::IsNullOrWhiteSpace($SessionId)) {
-        $requestedSessionId = $SessionId.Trim()
-        if (-not $parsed.observed_session_id) {
-            $errors += "Codex did not report a thread.started session ID for resume '$requestedSessionId'."
-            $ok = $false
-        } elseif (-not (Test-CodexSessionIdMatch $requestedSessionId $parsed.observed_session_id)) {
-            $errors += "Codex resumed session '$($parsed.observed_session_id)' instead of requested session '$requestedSessionId'."
-            $ok = $false
+    if ([string]::IsNullOrWhiteSpace($ConversationId)) { $ConversationId = $env:ANTIGRAVITY_CONVERSATION_ID }
+    $usageReceipt = $null
+    $usageBaseline = $null
+    if (-not [string]::IsNullOrWhiteSpace($ConversationId)) {
+        try {
+            . (Join-Path $PSScriptRoot 'session-usage.ps1') -ConversationId $ConversationId
+            $resolvedUsageDataDir = Get-CodexOrchestratorDataRoot -DataDir $UsageDataDir
+            $dispatchRunId = [guid]::NewGuid().ToString('N')
+            $usageReceipt = @{
+                ConversationId = $ConversationId; DataDir = $resolvedUsageDataDir; RunId = $dispatchRunId
+                StartedAt = [DateTimeOffset]::UtcNow; IsResume = [bool]$SessionId
+                RequestedSessionId = $SessionId; Role = $resolvedRole
+            }
+            if ($SessionId) { $usageBaseline = Get-CodexRolloutBaseline -SessionId $SessionId }
+            Write-CodexPendingUsageReceipt @usageReceipt -OutDir $resolvedOutDir
+        } catch {
+            [Console]::Error.WriteLine("Warning: Could not write pending Codex usage. $($_.Exception.Message)")
         }
     }
-    $structuredOutput = $null
-    if ([string]::IsNullOrWhiteSpace($finalMessage)) {
-        $errors += 'The final message is empty or contains only whitespace.'
-        $ok = $false
-    } elseif ($resolvedOutputSchema) {
+
+    $parsed = $null
+    $ok = $false
+    try {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $exitCode = 1
+        $prevEap = $ErrorActionPreference
+        $prevNativeEap = Get-Variable PSNativeCommandUseErrorActionPreference -ValueOnly -ErrorAction SilentlyContinue
+        Push-Location -LiteralPath $resolvedWorkDir
         try {
-            $value = ConvertFrom-CodexStructuredOutput -Message $finalMessage -Schema $schema
-            if ($ok) { $structuredOutput = $value }
-        } catch {
-            $errors += "Output schema validation failed. $($_.Exception.Message)"
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $promptText | & codex @codexArgs 1> $eventsPath 2> $stderrPath
+            $exitCode = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEap
+            $PSNativeCommandUseErrorActionPreference = $prevNativeEap
+            $sw.Stop()
+            Pop-Location
+        }
+
+        $afterSnap = Get-VcsSnapshot -WorkDir $resolvedWorkDir -VcsKind $vcsKind
+        $vcsDelta = Compare-VcsSnapshots -VcsKind $vcsKind -Before $beforeSnap.entries -After $afterSnap.entries `
+            -Changelist $Changelist -BeforeOk $beforeSnap.snapshot_ok -AfterOk $afterSnap.snapshot_ok
+
+        $eventLines = if (Test-Path -LiteralPath $eventsPath) {
+            [System.IO.File]::ReadAllLines($eventsPath, $utf8NoBom)
+        } else {
+            @()
+        }
+        $parsed = Parse-CodexEvents -Lines $eventLines -FallbackSessionId $SessionId
+
+        $finalMessage = ''
+        if (Test-Path -LiteralPath $lastMessagePath) {
+            $finalMessage = [System.IO.File]::ReadAllText($lastMessagePath, $utf8NoBom)
+        }
+        if ([string]::IsNullOrWhiteSpace($finalMessage)) {
+            $finalMessage = $parsed.last_agent_message
+        }
+
+        $maxPreviewChars = 1500
+        $preview = if ($finalMessage.Length -gt $maxPreviewChars) {
+            $finalMessage.Substring(0, $maxPreviewChars) + "`n... [truncated; full message in $lastMessagePath]"
+        } else {
+            $finalMessage
+        }
+
+        $failedCommands = @($parsed.commands | Where-Object { $null -ne $_.exit_code -and [int]$_.exit_code -ne 0 })
+        $errors = @($parsed.errors)
+        $ok = ($exitCode -eq 0) -and $parsed.turn_completed -and (-not $parsed.turn_failed)
+        if (-not $parsed.turn_completed) {
+            $errors += 'Codex did not report turn.completed.'
+        }
+        if ($parsed.conflicting_session_ids) {
+            $errors += 'Codex emitted conflicting thread.started session IDs.'
             $ok = $false
+        } elseif (-not [string]::IsNullOrWhiteSpace($SessionId)) {
+            $requestedSessionId = $SessionId.Trim()
+            if (-not $parsed.observed_session_id) {
+                $errors += "Codex did not report a thread.started session ID for resume '$requestedSessionId'."
+                $ok = $false
+            } elseif (-not (Test-CodexSessionIdMatch $requestedSessionId $parsed.observed_session_id)) {
+                $errors += "Codex resumed session '$($parsed.observed_session_id)' instead of requested session '$requestedSessionId'."
+                $ok = $false
+            }
+        }
+        $structuredOutput = $null
+        if ([string]::IsNullOrWhiteSpace($finalMessage)) {
+            $errors += 'The final message is empty or contains only whitespace.'
+            $ok = $false
+        } elseif ($resolvedOutputSchema) {
+            try {
+                $value = ConvertFrom-CodexStructuredOutput -Message $finalMessage -Schema $schema
+                if ($ok) { $structuredOutput = $value }
+            } catch {
+                $errors += "Output schema validation failed. $($_.Exception.Message)"
+                $ok = $false
+            }
+        }
+    } catch {
+        $ok = $false
+        throw
+    } finally {
+        if ($null -ne $usageReceipt) {
+            try {
+                $usageEvidence = @{}
+                if ($null -ne $parsed) {
+                    $usageEvidence = @{
+                        Usage = $parsed.measured_usage
+                        ObservedSessionId = $parsed.observed_session_id
+                        ConflictingSessionIds = $parsed.conflicting_session_ids
+                        TurnId = $parsed.turn_id
+                    }
+                }
+                Write-CodexDispatchUsage @usageReceipt @usageEvidence -Baseline $usageBaseline -ResolvedModel $resolvedModel -Succeeded $ok
+            } catch {
+                [Console]::Error.WriteLine("Warning: Could not finalize Codex usage. $($_.Exception.Message)")
+            }
         }
     }
     $observedGuid = [guid]::Empty
@@ -1529,5 +1589,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         -ResumeLast ([bool]$ResumeLast) `
         -Role $Role `
         -StateFile $StateFile `
-        -SessionIdSpecified ($PSBoundParameters.ContainsKey('SessionId'))
+        -SessionIdSpecified ($PSBoundParameters.ContainsKey('SessionId')) `
+        -ConversationId $ConversationId `
+        -UsageDataDir $UsageDataDir
 }

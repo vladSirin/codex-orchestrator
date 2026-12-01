@@ -14,6 +14,7 @@ Requires `PowerShell 7+` (`pwsh`, cross-platform) or `Windows PowerShell 5.1`, p
 
 - [Host routing rules](rules/AGENTS.md), [orchestration skill](skills/codex-orchestrator/SKILL.md), and [pre-review adversarial check](skills/pre-review-adversarial-check/SKILL.md)
 - [PowerShell dispatcher](skills/codex-orchestrator/scripts/codex-dispatch.ps1) and [test suite](skills/codex-orchestrator/scripts/test-codex-dispatch.ps1)
+- [Session usage hook](hooks.json), [standalone report](skills/codex-orchestrator/scripts/session-usage.ps1), [price table](skills/codex-orchestrator/session-prices.json), and [usage tests](skills/codex-orchestrator/scripts/test-session-usage.ps1)
 - [Two-Axis review schema](skills/codex-orchestrator/schemas/two-axis-review.schema.json) and [adversarial review template](skills/codex-orchestrator/prompts/adversarial-review.md)
 
 ## Workflow
@@ -79,6 +80,25 @@ For an adversarial review, copy the [prompt template](skills/codex-orchestrator/
 
 Run the local tests with `pwsh -NoProfile -File skills/codex-orchestrator/scripts/test-codex-dispatch.ps1`.
 
+## Session Usage Summary
+
+The hook reports usage every five explicit user turns. It runs after the planner finishes or at the next invocation if the report was missed.
+If stdout delivery succeeds while `hook-state.json` cannot be written, the banner may repeat until the hook saves its state.
+
+> **Session Usage (Turn 5)** · Total **400k tok** · Est. **~$1.84** *(short-ctx API)*\
+> Antigravity **120k** (30%, ~$0.51) · Codex **280k** (70%, ~$1.33 · 2 runs)
+
+The report covers the direct Antigravity transcript and Codex dispatches linked to the same conversation. Subagent conversations are outside the total. The dispatcher uses `ANTIGRAVITY_CONVERSATION_ID` or an explicit `-ConversationId`. USD estimates apply flat short-context Standard API rates to each model's token totals. Long-context tier multipliers, such as those for requests above 272k input tokens, fall outside the estimate. Pending runs, unverified resume deltas, and unpriced models can make the report partial.
+
+The data directory defaults to `~/.gemini/codex-orchestrator`. Set `CODEX_ORCHESTRATOR_DATA_DIR` to use a different directory. The dispatcher also accepts `-UsageDataDir` and the standalone report accepts `-DataDir`. All three overrides require absolute paths. Put overrides in `settings.json` in that directory. Use `everyTurns` for cadence, `prices` for per-model USD rates per million tokens, and `aliases` to map model names to price entries. Price keys are `input`, `cache_read`, `cache_write`, and `output`. Set `everyTurns` to `0` to disable automatic display. `CODEX_ORCHESTRATOR_USAGE_EVERY_N_TURNS` overrides the cadence in the file.
+
+Run the report from the plugin root. Omit `-Format json` for Markdown.
+
+```powershell
+pwsh -NoProfile -File ./skills/codex-orchestrator/scripts/session-usage.ps1 -ConversationId '<id>' -TranscriptPath '<path-to-transcript.jsonl>' -Format json
+pwsh -NoProfile -File ./skills/codex-orchestrator/scripts/test-session-usage.ps1
+```
+
 ## Managing the plugin
 
 Open [Codex Orchestrator](customization://codex-orchestrator) in Antigravity Customizations to enable or disable it.
@@ -87,6 +107,7 @@ Open [Codex Orchestrator](customization://codex-orchestrator) in Antigravity Cus
 
 | Version | Date | Summary |
 | --- | --- | --- |
+| 1.7.0 | 2026-12-01 | Added a five-turn session usage summary, per-conversation Codex receipts, and short-context Standard API estimates. |
 | 1.6.0 | 2026-11-28 | Bundled `pre-review-adversarial-check`, shifted multi-file research dossiers, doc/test drafting, and coding/debugging work from host subagents to Codex while keeping small 1–2 file edits and Dual Planning (`-Model latest-astra -ReasoningEffort high`) in Antigravity, switched substantive non-planning jobs to inherit Codex defaults (reserving `-ReasoningEffort medium` for chores), and documented concurrent thread-resume lock handling. |
 | 1.5.0 | 2026-11-27 | Added quota reset timestamp parsing (`quota_resets_at`, `completed_at`) in `codex-dispatch.ps1` and replaced permanent session-long host takeover with reset-aware cooldown and automatic Codex resumption. |
 | 1.4.0 | 2026-11-26 | Added `quota_exhausted` failure classification (`failure_kind`, `quota_exhausted`, `quota_detail`) in `codex-dispatch.ps1` and automatic host takeover with prominent user warning when Codex usage quota is exhausted. |
