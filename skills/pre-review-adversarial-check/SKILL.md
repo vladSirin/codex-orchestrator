@@ -9,7 +9,7 @@ description: >-
 Compress multi-round review loops into 1-2 clean rounds by locking down applicable invariants and running adversarial counterexamples **before** Round 1 review.
 
 ## 1. Triage-to-CL Escalation & Atomicity
-Activate whenever live triage reaches **3+ files** or spans **multiple hosts/processes**, before Round 1 on stateful automation (e.g., CI/infra, daemon, scheduler, lock/lease, alert, or migration state-machine changes), or when a review loop reaches **two automatic fix rounds** (at most two repair passes after Round 1):
+Activate whenever live triage reaches **3+ files** or spans **multiple hosts/processes**, before Round 1 on stateful automation (e.g., CI/infra, daemon, scheduler, lock/lease, alert, migration state-machine changes, or stateful hooks/telemetry readers with checkpoints or log parsers), or when a review loop reaches **two automatic fix rounds** (at most two repair passes after Round 1):
 1. **Split unrelated deliverables** into separate CLs/PRs unless runtime coupling requires one atomic changeset.
 2. **Design applicable invariants before edits:** Complete Section 2 below and run an upfront read-only planning pass before continuing implementation.
 3. **Hard stop after two automatic fix rounds:** Stop automatic edits after two automatic fix rounds; update the applicable Section 2 invariants first, report remaining blockers, and await explicit user direction before any further host edits, re-planning repair, or `workspace-write` delegation.
@@ -33,6 +33,7 @@ Evaluate **each category touched by the change** and explicitly record non-appli
 4. **Fail-Closed & Side-Effect Isolation** *(telemetry parsers, status writers, dry-run/drill modes)*
    - Fail closed on payloads or states violating the project schema or trust model (e.g., missing/corrupt files, `{}`, `null`, unexpected field types, unknown active sessions, or unattributed events matching substring prefixes instead of exact qualified task identity).
    - Isolate diagnostic/drill modes (such as `-DryRun` or wake drills) so expected refusals or drill failures never overwrite production health counters; validate optional embedded telemetry independently so malformed sub-payloads do not blank unrelated components.
+   - Define and test one complete record-schema contract before Round 1 for any line-delimited log or telemetry parser: blank lines vs. malformed JSON/framing, non-object roots, missing `type`/required keys, empty `{}` sub-objects, wrong value types, and cumulative/monotonic counter bounds. Close the whole input class at once rather than patching single counterexamples after review.
 
 ## 3. Adversarial Pre-Check & Dual-Layer Reviewer Parity
 Before dispatching Round 1 review:

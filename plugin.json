@@ -1,7 +1,7 @@
 {
   "name": "codex-orchestrator",
   "displayName": "Codex Orchestrator",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "Coordinate independent planning, bounded implementation, and evidence-based review between Antigravity and Codex. Pass structured output to the host and resume sessions by workspace and role.",
   "logo": "assets/logo.svg",
   "author": {
